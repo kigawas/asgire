@@ -1,9 +1,16 @@
 import asyncio
 import contextvars
+import sys
 import time
 
 from .compatibility import guarantee_single_callable
-from .timeout import timeout as async_timeout
+
+# Unlike our own timeout, asyncio's undoes its cancellation of the calling task
+# (Task.uncancel(), also new in 3.11), so the task is not left "cancelling".
+if sys.version_info >= (3, 11):
+    from asyncio import timeout as async_timeout
+else:
+    from .timeout import timeout as async_timeout
 
 
 class ApplicationCommunicator:

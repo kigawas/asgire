@@ -27,7 +27,7 @@ from typing import (
 )
 
 from .current_thread_executor import CurrentThreadExecutor
-from .local import _CVAR_NAME, Local, _rehome
+from .local import _CVAR_NAME, Local, _rehome, _thread_critical_cvar_name
 
 if TYPE_CHECKING:
     # This is not available to import at runtime
@@ -51,10 +51,18 @@ _DIRECTLY_INTROSPECTABLE_CALLABLES = (
 )
 
 
-def _restore_context(context: contextvars.Context) -> None:
+def _restore_context(context: contextvars.Context, finished_thread: Optional[int] = None) -> None:
+    # Thread-critical Local data is carried through other threads' contexts, so
+    # that it is there when a call comes back to its own thread. Nothing can
+    # read it once that thread is finished, so drop it then rather than leave
+    # it behind in the current context (django/asgiref#610).
+    finished_name = None if finished_thread is None else _thread_critical_cvar_name(finished_thread)
+
     # Check for changes in contextvars, and set them to the current
     # context for downstream consumers
     for cvar in context:
+        if cvar.name == finished_name:
+            continue
         cvalue = context.get(cvar)
         # asgiref is deliberately moving this context onto the current thread,
         # so re-home any Local storage to it. This keeps Local data visible
@@ -63,9 +71,11 @@ def _restore_context(context: contextvars.Context) -> None:
         # The type check guards against a foreign cvar that happens to share
         # the name.
         if cvar.name == _CVAR_NAME and type(cvalue) is tuple:
-            cvalue = _rehome(cvalue)
+            cvalue = _rehome(cvalue, cvar.get(None))
         try:
-            if cvar.get() != cvalue:
+            # Compare by identity: an equal value may still be a different
+            # object, and __eq__ is arbitrary code (django/asgiref#577).
+            if cvar.get() is not cvalue:
                 cvar.set(cvalue)
         except LookupError:
             cvar.set(cvalue)
@@ -279,6 +289,11 @@ class AsyncToSync(Generic[_P, _R]):
         # an asyncio.CancelledError to.
         task_context = getattr(SyncToAsync.threadlocal, "task_context", None)
 
+        # The thread a new event loop runs in, if one is made, and whether
+        # that thread is used for this call only.
+        loop_thread: Optional[int] = None
+        loop_thread_is_single_use = False
+
         # Use call_soon_threadsafe to schedule a synchronous callback on the
         # main event loop's thread if it's there, otherwise make a new loop
         # in this thread.
@@ -297,6 +312,8 @@ class AsyncToSync(Generic[_P, _R]):
             )
 
             async def new_loop_wrap() -> None:
+                nonlocal loop_thread
+                loop_thread = threading.get_ident()
                 loop = asyncio.get_running_loop()
                 self.loop_thread_executors[loop] = current_executor
                 try:
@@ -334,6 +351,7 @@ class AsyncToSync(Generic[_P, _R]):
                 else:
                     # Make our own event loop - in a new thread - and run inside that.
                     loop_executor = ThreadPoolExecutor(max_workers=1)
+                    loop_thread_is_single_use = True
 
                 loop_future = loop_executor.submit(asyncio.run, new_loop_wrap())
                 # Run the CurrentThreadExecutor until the future is done.
@@ -341,7 +359,7 @@ class AsyncToSync(Generic[_P, _R]):
                 # Wait for future and/or allow for exception propagation
                 loop_future.result()
         finally:
-            _restore_context(context[0])
+            _restore_context(context[0], finished_thread=loop_thread if loop_thread_is_single_use else None)
             # Restore old current thread executor state
             self.executors.current = old_executor
 
@@ -567,7 +585,13 @@ class SyncToAsync(Generic[_P, _R]):
                 exec_coro.cancel()
             ret = await exec_coro
         finally:
-            if self.context is None:
+            # Only copy the thread's context back once the thread has finished.
+            # After a cancellation it may still be running, and its context
+            # holds state that is only valid there, such as the
+            # CurrentThreadExecutor of an in-progress async_to_sync call
+            # (django/asgiref#621).
+            thread_finished = exec_coro.done() and not exec_coro.cancelled()
+            if self.context is None and thread_finished:
                 _restore_context(context)
             self.deadlock_context.set(False)
 

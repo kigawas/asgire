@@ -1,5 +1,6 @@
 # NEWLY ADDED
 import asyncio
+import contextvars
 import os
 import sys
 import threading
@@ -172,6 +173,84 @@ async def test_thread_sensitive_context_exit_cancelled_while_joining():
     while any(thread.is_alive() for thread in new_threads):
         await asyncio.sleep(0.01)
     await work["task"]
+
+
+@pytest.mark.asyncio
+async def test_sync_to_async_restores_equal_but_distinct_value():
+    # An equal value is still a different object: mutations made through the
+    # new one must be visible to the caller. (django/asgiref#577)
+    var = contextvars.ContextVar("var")
+    var.set([])
+    replacement = []
+
+    await sync_to_async(var.set)(replacement)
+    assert var.get() is replacement
+
+
+@pytest.mark.asyncio
+async def test_sync_to_async_restores_context_when_function_raises():
+    var = contextvars.ContextVar("var", default="caller")
+
+    def fail():
+        var.set("worker")
+        raise ValueError("sync error")
+
+    with pytest.raises(ValueError, match="sync error"):
+        await sync_to_async(fail)()
+    assert var.get() == "worker"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sync_to_async_restores_finished_thread_context():
+    # The cancellation reaches the view, which ends, and so does the thread:
+    # its context must be copied back even though the call was cancelled.
+    var = contextvars.ContextVar("var", default="caller")
+    started = asyncio.Event()
+
+    async def view():
+        var.set("view")
+        started.set()
+        await asyncio.Event().wait()
+
+    async def request():
+        with pytest.raises(asyncio.CancelledError):
+            await sync_to_async(async_to_sync(view))()
+        return var.get()
+
+    task = asyncio.create_task(request())
+    await started.wait()
+    task.cancel()
+    assert await task == "view"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sync_to_async_ignores_context_of_thread_in_new_loop():
+    # With force_new_loop, the cancelled call gives up without cancelling or
+    # waiting for the worker's future. The thread is still running, so its
+    # CurrentThreadExecutor must not reach the caller.
+    started = threading.Event()
+    release = threading.Event()
+
+    async def view():
+        started.set()
+        # Block the new loop, so that the thread cannot finish early
+        release.wait(5)
+
+    async def request():
+        # Currently a RuntimeError, as the view's task is in another loop
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            await sync_to_async(async_to_sync(view, force_new_loop=True))()
+        return getattr(AsyncToSync.executors, "current", None)
+
+    async with ThreadSensitiveContext():
+        task = asyncio.create_task(request())
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        try:
+            assert await task is None
+        finally:
+            release.set()
 
 
 @pytest.mark.asyncio

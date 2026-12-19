@@ -29,9 +29,23 @@ _CVAR_NAME = "asgiref.local"
 # an isinstance check.
 
 
-def _rehome(storage: "tuple[int, dict[str, Any]]") -> "tuple[int, dict[str, Any]]":
-    """Return a copy of *storage* owned by the current thread."""
-    return (get_ident(), storage[1])
+def _rehome(
+    storage: "tuple[int, dict[str, Any]]", current: "tuple[int, dict[str, Any]] | None"
+) -> "tuple[int, dict[str, Any]]":
+    """Return *storage* as owned by the current thread.
+
+    That is *current*, the value already set in this thread, if it holds the
+    same data: the caller can then see that there is nothing to change.
+    """
+    ident = get_ident()
+    if current is not None and current[0] == ident and current[1] is storage[1]:
+        return current
+    return (ident, storage[1])
+
+
+def _thread_critical_cvar_name(thread_id: int) -> str:
+    """Return the name of the ContextVars holding *thread_id*'s thread-critical data."""
+    return f"asgiref.local.thread_critical:{thread_id}"
 
 
 class _CVar:
@@ -40,12 +54,15 @@ class _CVar:
     Each async thread creates its own instance (held on the Local's
     ``threading.local``), so the data is already confined to one thread and
     needs no thread tag; the contextvar provides the per-task isolation. Its
-    distinct name also keeps ``_restore_context`` from treating it as
-    re-homeable cross-thread storage.
+    distinct name keeps ``_restore_context`` from treating it as re-homeable
+    cross-thread storage, and names the owning thread so the data can be
+    dropped once that thread is finished.
     """
 
+    _data: "contextvars.ContextVar[dict[str, Any]]"
+
     def __init__(self) -> None:
-        self._data: "contextvars.ContextVar[dict[str, Any]]" = contextvars.ContextVar("asgiref.local.thread_critical")
+        object.__setattr__(self, "_data", contextvars.ContextVar(_thread_critical_cvar_name(get_ident())))
 
     def __getattr__(self, key):
         storage_object = self._data.get({})
@@ -56,7 +73,8 @@ class _CVar:
 
     def __setattr__(self, key: str, value: Any) -> None:
         if key == "_data":
-            return super().__setattr__(key, value)
+            # Storing it would replace the ContextVar (django/asgiref#576)
+            raise AttributeError("Cannot set attribute '_data' on a thread-critical Local")
 
         storage_object = self._data.get({}).copy()
         storage_object[key] = value
