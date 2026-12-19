@@ -224,36 +224,6 @@ async def test_cancelled_sync_to_async_restores_finished_thread_context():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_sync_to_async_ignores_context_of_thread_in_new_loop():
-    # With force_new_loop, the cancelled call gives up without cancelling or
-    # waiting for the worker's future. The thread is still running, so its
-    # CurrentThreadExecutor must not reach the caller.
-    started = threading.Event()
-    release = threading.Event()
-
-    async def view():
-        started.set()
-        # Block the new loop, so that the thread cannot finish early
-        release.wait(5)
-
-    async def request():
-        # Currently a RuntimeError, as the view's task is in another loop
-        with pytest.raises((asyncio.CancelledError, RuntimeError)):
-            await sync_to_async(async_to_sync(view, force_new_loop=True))()
-        return getattr(AsyncToSync.executors, "current", None)
-
-    async with ThreadSensitiveContext():
-        task = asyncio.create_task(request())
-        while not started.is_set():
-            await asyncio.sleep(0.01)
-        task.cancel()
-        try:
-            assert await task is None
-        finally:
-            release.set()
-
-
-@pytest.mark.asyncio
 async def test_sync_to_async_exception_propagation():
     @sync_to_async
     def fail():
