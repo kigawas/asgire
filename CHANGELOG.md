@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fix context changes being lost or crashing when crossing `sync_to_async` / `async_to_sync`: values are now compared by identity rather than `==`, so an equal but distinct object is propagated and a value's `__eq__` is never called, syncing upstream [asgiref#577](https://github.com/django/asgiref/pull/577)
+- Fix a cancelled `sync_to_async` call copying context back from a worker thread that is still running, which could fail later thread-sensitive calls with `CurrentThreadExecutor already quit or is broken`, syncing upstream [asgiref#621](https://github.com/django/asgiref/issues/621)
+- Fix `Local(thread_critical=True)` leaking a context variable and its value into the caller on every `async_to_sync` call that runs in its own event loop thread, syncing upstream [asgiref#610](https://github.com/django/asgiref/issues/610). Data set inside an `AsyncSingleThreadContext` is still kept after it exits, as in upstream
+- Fix `WsgiToAsgi` crashing when `scope["server"]` is `None`, and reporting `SERVER_PORT` as `"None"` for unix sockets (now `"0"`), syncing upstream [asgiref#553](https://github.com/django/asgiref/pull/553)
+- Fix `ApplicationCommunicator` leaving the calling task marked as being cancelled after a handled timeout, by using `asyncio.timeout()` on Python 3.11+, syncing upstream [asgiref#598](https://github.com/django/asgiref/pull/598)
+- Setting `_data` on a `Local(thread_critical=True)` in async code now raises `AttributeError` instead of corrupting its storage, syncing upstream [asgiref#576](https://github.com/django/asgiref/pull/576)
+
 ## 3.13.0
 
 - `AsyncToSync` now resolves the event loop at call time instead of capturing it at construction, syncing upstream [asgiref#562](https://github.com/django/asgiref/issues/562). A wrapper built while a loop is running no longer binds to that loop, so it cannot deadlock on it later (e.g. pytest-asyncio stopping the loop between tests); the stopped-loop guard from previous version is kept for the parent-loop (threadlocal) path, which upstream does not guard

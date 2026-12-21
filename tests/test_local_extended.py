@@ -71,3 +71,23 @@ async def test_thread_critical_async_get_set_del():
         local.foo
     with pytest.raises(AttributeError, match="no attribute"):
         del local.foo
+
+
+@pytest.mark.asyncio
+async def test_thread_critical_async_data_name_protected():
+    # `_data` is where _CVar keeps its ContextVar, so assigning it would
+    # destroy the storage. (django/asgiref#576)
+    local = Local(thread_critical=True)
+    local.foo = 1
+    with pytest.raises(AttributeError, match="_data"):
+        local._data = "user supplied value"
+    assert local.foo == 1
+
+
+@pytest.mark.asyncio
+async def test_data_name_is_an_ordinary_key():
+    # A non-thread-critical Local has no _CVar, so `_data` is free to use.
+    local = Local()
+    local.foo = 1
+    local._data = 2
+    assert (local.foo, local._data) == (1, 2)
