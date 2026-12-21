@@ -8,6 +8,8 @@
 - Fix `WsgiToAsgi` crashing when `scope["server"]` is `None`, and reporting `SERVER_PORT` as `"None"` for unix sockets (now `"0"`), syncing upstream [asgiref#553](https://github.com/django/asgiref/pull/553)
 - Fix `ApplicationCommunicator` leaving the calling task marked as being cancelled after a handled timeout, by using `asyncio.timeout()` on Python 3.11+, syncing upstream [asgiref#598](https://github.com/django/asgiref/pull/598)
 - Setting `_data` on a `Local(thread_critical=True)` in async code now raises `AttributeError` instead of corrupting its storage, syncing upstream [asgiref#576](https://github.com/django/asgiref/pull/576)
+- Fix cancelled `sync_to_async` calls leaving async code running forever (in upstream), such as a long-polling view behind sync middleware after the client disconnects. The cancellation was lost if it arrived while sync code was running or just before the view started, after an earlier `async_to_sync` call that itself used `sync_to_async`, or when the view ran with `force_new_loop`, which also raised `RuntimeError: ... attached to a different loop`. Unlike upstream, if sync code is running when the cancellation arrives, the next `async_to_sync` call made by that code now raises `CancelledError` without starting its coroutine, even if it is not the view
+- Fix a thread waiting forever, and its `sync_to_async` call with it, if it calls `async_to_sync` just as the event loop it would use ends (in upstream). This applies to loops started by `async_to_sync` itself, for example with `force_new_loop`. The call now raises `CancelledError`
 
 ## 3.13.0
 
