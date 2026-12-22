@@ -18,8 +18,9 @@ from unittest import mock
 
 import pytest
 
+from asgiref.current_thread_executor import CurrentThreadExecutor
 from asgiref.sync import (
-    AsyncToSync,
+    SyncToAsync,
     ThreadSensitiveContext,
     async_to_sync,
     markcoroutinefunction,
@@ -403,17 +404,17 @@ def patch_sending_coroutines(after_sending):
     Calls after_sending(loop, result) in the thread that has just sent a
     coroutine to a loop through async_to_sync, with the future it waits for.
     """
-    call_soon_threadsafe = asyncio.BaseEventLoop.call_soon_threadsafe
+    run_until_future = CurrentThreadExecutor.run_until_future
 
-    def patched(loop, callback, *args, **kwargs):
-        if getattr(callback, "__name__", None) != "create_task":
-            return call_soon_threadsafe(loop, callback, *args, **kwargs)
-        result = inspect.getcoroutinelocals(args[0])["call_result"]
-        handle = call_soon_threadsafe(loop, callback, *args, **kwargs)
-        after_sending(loop, result)
-        return handle
+    def patched(executor, future, on_idle=None):
+        # Without on_idle, the thread waits for a loop that it has just made
+        if on_idle is not None:
+            after_sending(SyncToAsync.threadlocal.main_event_loop, future)
+            # The thread may check on the loop at any time, such as now
+            on_idle()
+        return run_until_future(executor, future, on_idle)
 
-    return mock.patch.object(asyncio.BaseEventLoop, "call_soon_threadsafe", patched)
+    return mock.patch.object(CurrentThreadExecutor, "run_until_future", patched)
 
 
 def wait_until_closed(loop):
@@ -493,18 +494,6 @@ def test_result_that_arrives_before_loop_ends_is_kept():
         async_to_sync(main)()
 
     assert results == ["finished"]
-
-
-def test_finished_calls_are_not_kept_for_their_loop():
-    async def main():
-        loop = asyncio.get_running_loop()
-        await sync_to_async(async_to_sync(make_nested_call))()
-        # This loop may go on for as long as the program does
-        assert not AsyncToSync.loop_results[loop]._results
-        return loop
-
-    loop = async_to_sync(main)()
-    assert loop not in AsyncToSync.loop_results
 
 
 @pytest.mark.asyncio

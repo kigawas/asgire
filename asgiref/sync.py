@@ -1,5 +1,6 @@
 import asyncio
 import asyncio.coroutines
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -21,7 +22,6 @@ from typing import (
     List,
     Optional,
     ParamSpec,
-    Set,
     TypeVar,
     Union,
     overload,
@@ -322,57 +322,58 @@ class _TaskContext:
         task.cancel()
 
 
-class _LoopResults:
+def _cancel_result(result: "Future[Any]") -> None:
+    try:
+        result.set_exception(asyncio.CancelledError())
+    except InvalidStateError:
+        # It has arrived
+        pass
+
+
+class _LoopWatcher:
     """
-    The results that threads are waiting for from an event loop that
-    AsyncToSync runs.
+    Watches the event loop that a thread is waiting for a result from.
 
-    A coroutine that is sent to a loop just before it ends never starts, and
-    its result never arrives. The results still missing once the loop has
-    closed are cancelled, so that no thread waits for them forever.
+    A loop may end before the coroutine it was sent does, and the result then
+    never arrives. The thread must not wait for it forever: that would keep the
+    program from exiting, and block other code that needs the thread, such as
+    all thread-sensitive code if it is the shared one. Nothing tells when a loop
+    ends, so the thread calls check() every now and then while it waits.
     """
 
-    __slots__ = ("_lock", "_results", "_closed")
+    __slots__ = ("_loop", "_result", "_awaiting_run")
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._results: "Set[Future[Any]]" = set()
-        self._closed = False
+    def __init__(self, loop: asyncio.AbstractEventLoop, result: "Future[Any]") -> None:
+        self._loop = loop
+        self._result = result
+        self._awaiting_run = False
 
-    def add(self, result: "Future[Any]") -> None:
+    def check(self) -> None:
         """
-        Add the result of a coroutine that has been sent to the loop.
+        Cancel the result if the loop has ended.
         """
-        with self._lock:
-            closed = self._closed
-            if not closed:
-                self._results.add(result)
-        if closed:
-            self._cancel(result)
-        else:
-            result.add_done_callback(self._discard)
+        if not self._loop.is_closed():
+            # A loop that has stopped may be run again until it is closed
+            if self._loop.is_running() or not self._program_is_exiting():
+                return
+            if not self._awaiting_run:
+                # Wait for that until the next check, but no longer. The loop
+                # may run in short steps, all between two checks, so have it
+                # tell. It raises RuntimeError if it has just closed.
+                self._awaiting_run = True
+                with contextlib.suppress(RuntimeError):
+                    self._loop.call_soon_threadsafe(self._has_run)
+                return
+        _cancel_result(self._result)
 
-    def close(self) -> None:
-        """
-        Cancel the missing results. Call this once the loop has closed.
-        """
-        with self._lock:
-            self._closed = True
-            results = list(self._results)
-        for result in results:
-            self._cancel(result)
-
-    def _discard(self, result: "Future[Any]") -> None:
-        with self._lock:
-            self._results.discard(result)
+    def _has_run(self) -> None:
+        self._awaiting_run = False
 
     @staticmethod
-    def _cancel(result: "Future[Any]") -> None:
-        try:
-            result.set_exception(asyncio.CancelledError())
-        except InvalidStateError:
-            # It arrived before the loop closed
-            pass
+    def _program_is_exiting() -> bool:
+        # Python sets this before it waits for all threads to end. Public
+        # alternatives, such as atexit, only come after that.
+        return getattr(threading, "_SHUTTING_DOWN", False)
 
 
 class AsyncToSync(Generic[_P, _R]):
@@ -395,9 +396,6 @@ class AsyncToSync(Generic[_P, _R]):
     # When we can't find a CurrentThreadExecutor from the context, such as
     # inside create_task, we'll look it up here from the running event loop.
     loop_thread_executors: "Dict[asyncio.AbstractEventLoop, CurrentThreadExecutor]" = {}
-
-    # The results that threads are waiting for from each event loop we run.
-    loop_results: "Dict[asyncio.AbstractEventLoop, _LoopResults]" = {}
 
     async_single_thread_context: "contextvars.ContextVar[AsyncSingleThreadContext]" = contextvars.ContextVar(
         "async_single_thread_context"
@@ -483,59 +481,63 @@ class AsyncToSync(Generic[_P, _R]):
         # main event loop's thread if it's there, otherwise make a new loop
         # in this thread.
         try:
-            awaitable = self.main_wrap(
-                call_result,
-                sys.exc_info(),
-                task_context,
-                context,
-                # prepare an awaitable which can be passed as is to self.main_wrap,
-                # so that `args` and `kwargs` don't need to be
-                # destructured when passed to self.main_wrap
-                # (which is required by `ParamSpec`)
-                # as that may cause overlapping arguments
-                self.awaitable(*args, **kwargs),
-            )
+            # prepare an awaitable which can be passed as is to self.main_wrap,
+            # so that `args` and `kwargs` don't need to be
+            # destructured when passed to self.main_wrap
+            # (which is required by `ParamSpec`)
+            # as that may cause overlapping arguments
+            inner = self.awaitable(*args, **kwargs)
+            awaitable = self.main_wrap(call_result, sys.exc_info(), task_context, context, inner)
 
             def run_new_loop() -> None:
                 nonlocal loop_thread
                 loop_thread = threading.get_ident()
-                loop: Optional[asyncio.AbstractEventLoop] = None
-                results = _LoopResults()
 
                 async def new_loop_wrap() -> None:
-                    nonlocal loop
                     loop = asyncio.get_running_loop()
                     self.loop_thread_executors[loop] = current_executor
-                    self.loop_results[loop] = results
                     try:
                         await awaitable
                     finally:
                         del self.loop_thread_executors[loop]
 
-                try:
-                    asyncio.run(new_loop_wrap())
-                finally:
-                    results.close()
-                    self.loop_results.pop(loop, None)  # type: ignore[arg-type]
+                asyncio.run(new_loop_wrap())
+
+            # Used in the event loop's thread, which must not keep the returned
+            # object alive: freeing it may run code that needs this thread
+            result_ref = weakref.ref(call_result)
+
+            def start_task(loop: asyncio.AbstractEventLoop) -> None:
+                loop.create_task(awaitable).add_done_callback(task_done)
+
+            def task_done(task: "asyncio.Task[None]") -> None:
+                result = result_ref()
+                if result is None or result.done():
+                    return
+                # main_wrap always sets the result, so it has not run: the task
+                # was cancelled before its first step, as when asyncio.run()
+                # ends. Do what main_wrap does for a cancelled task.
+                if asyncio.iscoroutine(inner):
+                    inner.close()
+                if task_context is not None:
+                    task_context.add(task)
+                    task_context.remove(task, asyncio.CancelledError())
+                _cancel_result(result)
 
             # is_running() guards against a stale threadlocal loop that has
             # since stopped: call_soon_threadsafe on it would succeed but the
             # callback would never run, parking this thread forever
             # (django/asgiref#525).
             if main_event_loop is not None and main_event_loop.is_running():
-                # Look this up first: it is only removed after the loop has
-                # closed, and then call_soon_threadsafe raises.
-                results = self.loop_results.get(main_event_loop)
                 try:
-                    main_event_loop.call_soon_threadsafe(main_event_loop.create_task, awaitable)
+                    main_event_loop.call_soon_threadsafe(start_task, main_event_loop)
                 except RuntimeError:
                     running_in_main_event_loop = False
                 else:
                     running_in_main_event_loop = True
-                    if results is not None:
-                        results.add(call_result)
                     # Run the CurrentThreadExecutor until the future is done.
-                    current_executor.run_until_future(call_result)
+                    watcher = _LoopWatcher(main_event_loop, call_result)
+                    current_executor.run_until_future(call_result, on_idle=watcher.check)
             else:
                 running_in_main_event_loop = False
 
@@ -628,10 +630,15 @@ class AsyncToSync(Generic[_P, _R]):
         # and lose the awaitable's context changes.
         context[0] = contextvars.copy_context()
 
-        if exception is not None:
-            call_result.set_exception(exception)
-        else:
-            call_result.set_result(result)
+        try:
+            if exception is not None:
+                call_result.set_exception(exception)
+            else:
+                call_result.set_result(result)
+        except InvalidStateError:
+            # The loop had ended, so the result was cancelled. This task is
+            # being thrown away, or the loop was run again.
+            pass
 
 
 class SyncToAsync(Generic[_P, _R]):
@@ -802,41 +809,55 @@ class SyncToAsync(Generic[_P, _R]):
         )
         ret: _R
         try:
-            ret = await asyncio.shield(exec_coro)
-        except asyncio.CancelledError:
-            # Stay in this block, so that what is raised from here on has this
-            # error as its context: callers may look for their own message.
-            if exec_coro.done():
-                raise
-            while task_context.cancel():
-                # The task may handle the cancellation, so wait to see how the
-                # function ends.
-                try:
-                    ret = await asyncio.shield(exec_coro)
-                    break
-                except asyncio.CancelledError:
-                    if exec_coro.done():
-                        raise
-            else:
-                # The thread is running sync code or cleaning up, which may
-                # take any time, so stop waiting for it.
-                exec_coro.cancel()
-                raise
-            if task_context.cancel_pending:
-                # The task ended before it could be cancelled
-                raise
-        finally:
-            # Only copy the thread's context back once the thread has finished.
-            # After a cancellation it may still be running, and its context
-            # holds state that is only valid there, such as the
-            # CurrentThreadExecutor of an in-progress async_to_sync call
-            # (django/asgiref#621).
-            thread_finished = exec_coro.done() and not exec_coro.cancelled()
-            if self.context is None and thread_finished:
-                _restore_context(context)
-            self.deadlock_context.set(False)
+            try:
+                ret = await asyncio.shield(exec_coro)
+            except asyncio.CancelledError:
+                # Stay in this block, so that what is raised from here on has
+                # this error as its context: callers may look for their own
+                # message.
+                if exec_coro.done():
+                    raise
+                while task_context.cancel():
+                    # The task may handle the cancellation, so wait to see how
+                    # the function ends.
+                    try:
+                        ret = await asyncio.shield(exec_coro)
+                        break
+                    except asyncio.CancelledError:
+                        if exec_coro.done():
+                            raise
+                else:
+                    # The thread is running sync code or cleaning up, which may
+                    # take any time, so stop waiting for it.
+                    exec_coro.cancel()
+                    raise
+                if task_context.cancel_pending:
+                    # The task ended before it could be cancelled
+                    raise
+        except GeneratorExit:
+            # The event loop ended before this call did, and the garbage
+            # collector is closing this coroutine. It does so in the context of
+            # any code that happens to be running, so leave that alone.
+            raise
+        except BaseException:
+            self._leave_thread(exec_coro, context)
+            raise
+        self._leave_thread(exec_coro, context)
 
         return ret
+
+    def _leave_thread(self, exec_coro: "asyncio.Future[_R]", context: contextvars.Context) -> None:
+        """
+        Restore the state of the calling task once a call has ended.
+        """
+        # Only copy the thread's context back once the thread has finished.
+        # After a cancellation it may still be running, and its context holds
+        # state that is only valid there, such as the CurrentThreadExecutor of
+        # an in-progress async_to_sync call (django/asgiref#621).
+        thread_finished = exec_coro.done() and not exec_coro.cancelled()
+        if self.context is None and thread_finished:
+            _restore_context(context)
+        self.deadlock_context.set(False)
 
     def __get__(self, parent: Any, objtype: Any) -> Callable[_P, Coroutine[Any, Any, _R]]:
         """
