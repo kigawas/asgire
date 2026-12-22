@@ -47,6 +47,8 @@ class CurrentThreadExecutor(Executor):
     the thread they came from.
     """
 
+    idle_interval = 1.0
+
     def __init__(self, old_executor: "CurrentThreadExecutor | None") -> None:
         self._work_thread = threading.current_thread()
         self._work_ready = threading.Condition(threading.Lock())
@@ -54,10 +56,13 @@ class CurrentThreadExecutor(Executor):
         self._broken = False  # synchronized by _work_ready
         self._old_executor = old_executor
 
-    def run_until_future(self, future: "Future[Any]") -> None:
+    def run_until_future(self, future: "Future[Any]", on_idle: "Callable[[], None] | None" = None) -> None:
         """
         Runs the code in the work queue until a result is available from the future.
         Should be run from the thread the executor is initialised in.
+
+        While there is nothing to run, on_idle is called every idle_interval
+        seconds. It may give the future a result, which ends the wait.
         """
         # Check we're in the right thread
         if threading.current_thread() != self._work_thread:
@@ -69,17 +74,25 @@ class CurrentThreadExecutor(Executor):
                 self._work_ready.notify()
 
         future.add_done_callback(done)
+        timeout = None if on_idle is None else self.idle_interval
         # Keep getting and running work items until the future we're waiting for
         # is done and the queue is empty.
         while True:
             with self._work_ready:
-                while not self._work_items and not self._broken:
-                    self._work_ready.wait()
-                if not self._work_items:
+                timed_out = False
+                while not self._work_items and not self._broken and not timed_out:
+                    timed_out = not self._work_ready.wait(timeout)
+                if not self._work_items and self._broken:
                     break
                 # Get a work item and run it
-                work_item = self._work_items.popleft()
-            work_item.run()
+                work_item = self._work_items.popleft() if self._work_items else None
+            if work_item is not None:
+                work_item.run()
+            else:
+                # Without on_idle there is no timeout. Call it without holding
+                # the lock, which done() takes.
+                assert on_idle is not None
+                on_idle()
             del work_item
 
     def submit(
