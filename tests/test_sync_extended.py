@@ -1,6 +1,7 @@
 # NEWLY ADDED
 import asyncio
 import contextvars
+import multiprocessing
 import os
 import sys
 import threading
@@ -134,11 +135,107 @@ async def test_async_to_sync_captures_context_before_resolving():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_thread_sensitive_context_exit_waits_without_another_thread(fail):
+    # The context waits for sync code that is still running, also after an
+    # error, but starts no thread to do so. (django/asgiref#612)
+    started = asyncio.Event()
+    release = threading.Event()
+    about_to_exit = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    finished = []
+
+    def blocking():
+        loop.call_soon_threadsafe(started.set)
+        release.wait(5)
+        finished.append(threading.current_thread())
+
+    async def scope():
+        async with ThreadSensitiveContext():
+            tasks.append(asyncio.create_task(sync_to_async(blocking)()))
+            await started.wait()
+            about_to_exit.set()
+            if fail:
+                raise ValueError("block failed")
+
+    tasks = []
+    threads_before = set(threading.enumerate())
+    scope_task = asyncio.create_task(scope())
+    # As below, scope_task is waiting in __aexit__ once this returns
+    await about_to_exit.wait()
+    new_threads = set(threading.enumerate()) - threads_before
+    assert not scope_task.done()
+
+    release.set()
+    if fail:
+        with pytest.raises(ValueError, match="block failed"):
+            await scope_task
+    else:
+        await scope_task
+    assert finished == list(new_threads)
+    await tasks[0]
+
+
+def leave_thread_sensitive_context_when_program_exits(report):
+    in_block = threading.Event()
+
+    async def main():
+        async with ThreadSensitiveContext():
+            await sync_to_async(lambda: None)()
+            in_block.set()
+            while threading.main_thread().is_alive():
+                await asyncio.sleep(0.01)
+        report("left the block")
+
+    threading.Thread(target=lambda: asyncio.run(main())).start()
+    assert in_block.wait(5)
+
+
+def test_thread_sensitive_context_exit_when_program_exits():
+    # The main thread may end before an event loop in another thread does.
+    # Executors then take no more calls, but leaving the block must not fail.
+    context = multiprocessing.get_context("spawn")
+    reports = context.SimpleQueue()
+    process = context.Process(target=leave_thread_sensitive_context_when_program_exits, args=(reports.put,))
+    process.start()
+    process.join(30)
+    if process.is_alive():
+        process.kill()
+        pytest.fail("the process did not exit")
+    assert not reports.empty()
+    assert reports.get() == "left the block"
+
+
+@pytest.mark.asyncio
+async def test_thread_sensitive_context_exit_when_executor_takes_no_more_calls():
+    # The same in this process, where shutting the executor down stands in for
+    # the end of the program
+    async with ThreadSensitiveContext() as context:
+        thread = await sync_to_async(threading.current_thread)()
+        SyncToAsync.context_to_thread_executor[context].shutdown()
+    assert not thread.is_alive()
+    assert SyncToAsync.thread_sensitive_context.get(None) is None
+
+
+@pytest.mark.asyncio
+async def test_executor_context_left_in_another_task_rejects_later_calls():
+    # The context cannot be reset from another task, such as one that closes an
+    # async generator. Later calls must not silently run in some other thread.
+    thread = sync_to_async(threading.current_thread)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        context = ThreadSensitiveContext(executor=executor)
+        await context.__aenter__()
+        assert await thread() is executor.submit(threading.current_thread).result()
+        with pytest.raises(ValueError, match="different Context"):
+            await asyncio.create_task(context.__aexit__(None, None, None))
+        with pytest.raises(RuntimeError, match="has exited"):
+            await thread()
+
+
+@pytest.mark.asyncio
 async def test_thread_sensitive_context_exit_cancelled_while_joining():
-    # Covers ThreadSensitiveContext.__aexit__'s InvalidStateError branch:
-    # cancelling the task that is awaiting the executor join leaves the join
-    # thread to finish later, and its set_result() then finds the future
-    # already cancelled.
+    # Cancelling the task that is waiting in __aexit__ ends the wait at once.
+    # The sync code still finishes, and its thread then ends.
     started = threading.Event()
     release = threading.Event()
     about_to_exit = asyncio.Event()
@@ -159,17 +256,15 @@ async def test_thread_sensitive_context_exit_cancelled_while_joining():
     scope_task = asyncio.create_task(scope())
     # Event.set() wakes this waiter via call_soon, so by the time wait()
     # returns, scope_task has already run through __aexit__'s synchronous
-    # prefix (spawning the join thread) and parked at its await.
+    # prefix (shutting down the executor) and parked at its await.
     await about_to_exit.wait()
     scope_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await scope_task
 
-    # Unblock the worker: the join thread completes the shutdown and hits
-    # set_result on the already-cancelled future. Both threads exiting means
-    # that set_result call has happened.
-    release.set()
     new_threads = set(threading.enumerate()) - threads_before
+    assert len(new_threads) == 1
+    release.set()
     while any(thread.is_alive() for thread in new_threads):
         await asyncio.sleep(0.01)
     await work["task"]

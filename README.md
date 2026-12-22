@@ -158,6 +158,31 @@ await sync_to_async(orm_call)()
 await sync_to_async(cpu_bound, thread_sensitive=False)()
 ```
 
+Django's `a`-prefixed methods are always thread-sensitive, so within a request
+they run one at a time, even with `asyncio.gather`. To run some of them alongside
+the rest, give them a thread of their own with
+`ThreadSensitiveContext(executor=...)`:
+
+```python
+async def count_logins():
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        async with ThreadSensitiveContext(executor=executor):
+            try:
+                return await AuthLog.objects.acount()
+            finally:
+                # This thread has its own database connection
+                await sync_to_async(connections.close_all)()
+    finally:
+        # Not `with`: after a cancellation it would block the event loop
+        executor.shutdown(wait=False)
+
+logins, user = await asyncio.gather(count_logins(), User.objects.aget(id=user_id))
+```
+
+As the connection is a separate one, these queries don't see the request's
+uncommitted changes. Don't use one executor for two blocks at the same time.
+
 ## Development
 
 ```bash

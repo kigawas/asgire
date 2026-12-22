@@ -9,7 +9,7 @@ import threading
 import types
 import warnings
 import weakref
-from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
+from concurrent.futures import Executor, Future, InvalidStateError, ThreadPoolExecutor
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -50,6 +50,21 @@ _DIRECTLY_INTROSPECTABLE_CALLABLES = (
     types.BuiltinMethodType,
     functools.partial,
 )
+
+
+def get_current_task() -> "Optional[asyncio.Task[Any]]":
+    """
+    Return the current asyncio task, also from sync code that a task called.
+
+    In sync code, this is the task that called the innermost running
+    SyncToAsync function, or None outside such a call. In an event loop, it is
+    the same as asyncio.current_task(), so None in a callback.
+    """
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        # No event loop is running in this thread
+        return getattr(SyncToAsync.threadlocal, "current_task", None)
 
 
 def _restore_context(context: contextvars.Context, finished_thread: Optional[int] = None) -> None:
@@ -147,8 +162,22 @@ class ThreadSensitiveContext:
     The ThreadSensitiveContext() context manager may be used to specify a
     thread pool per context.
 
-    This context manager is re-entrant, so only the outer-most call to
-    ThreadSensitiveContext will set the context.
+    By default, only the outer-most ThreadSensitiveContext sets the context, and
+    the ones inside it do nothing.
+
+    Pass an executor to run the block's thread-sensitive code there instead,
+    even inside another context or an AsyncToSync call. The outer context
+    applies again after the block. The executor must run one call at a time, all
+    on the same thread, like ThreadPoolExecutor(max_workers=1).
+
+    The executor is yours to shut down, and can be used for another block after
+    this one. A cancelled call may still be running in it after the block, so
+    use shutdown(wait=False) in async code, not a "with" statement: waiting for
+    the call would block the event loop, and deadlock if the call needs it.
+
+    A context with an executor can be entered only once. Tasks started inside
+    the block must end before it does: thread-sensitive calls that they make
+    later raise RuntimeError.
 
     Usage:
 
@@ -157,14 +186,34 @@ class ThreadSensitiveContext:
     ...     await sync_to_async(time.sleep, 1)()
     """
 
-    def __init__(self):
-        self.token = None
+    def __init__(self, *, executor: Optional[Executor] = None) -> None:
+        self._executor = executor
+        self.token: "Optional[contextvars.Token[ThreadSensitiveContext]]" = None
+        self._old_executor: Optional[CurrentThreadExecutor] = None
+        # Only set for a context with an executor
+        self._exited = False
 
     async def __aenter__(self):
-        try:
-            SyncToAsync.thread_sensitive_context.get()
-        except LookupError:
+        if self._executor is not None:
+            if self.token is not None:
+                raise RuntimeError("ThreadSensitiveContext is already entered")
+            if self._exited:
+                # Tasks left over from the first block would run in this one
+                raise RuntimeError("ThreadSensitiveContext with an executor cannot be entered again")
             self.token = SyncToAsync.thread_sensitive_context.set(self)
+            SyncToAsync.context_to_thread_executor[self] = self._executor
+            # SyncToAsync prefers the thread of an outer AsyncToSync call to
+            # this context, so hide it for the block. An AsyncToSync call made
+            # inside the block still sets its own, and must: the executor's
+            # only thread is then waiting for that call, so running anything
+            # there would deadlock.
+            self._old_executor = getattr(AsyncToSync.executors, "current", None)
+            AsyncToSync.executors.current = None
+        else:
+            try:
+                SyncToAsync.thread_sensitive_context.get()
+            except LookupError:
+                self.token = SyncToAsync.thread_sensitive_context.set(self)
 
         return self
 
@@ -173,25 +222,28 @@ class ThreadSensitiveContext:
             return
 
         executor = SyncToAsync.context_to_thread_executor.pop(self, None)
+        # Set this first: reset() raises in a task other than the one that
+        # entered, and later calls must not get a new thread then either
+        self._exited = self._executor is not None
         SyncToAsync.thread_sensitive_context.reset(self.token)
+        self.token = None
+        if self._executor is not None:
+            AsyncToSync.executors.current = self._old_executor
+            self._old_executor = None
+            # The executor is the caller's to shut down
+            return
         if executor:
-            # The executor's worker thread may itself be waiting for this
-            # event loop, so a blocking shutdown() here would deadlock it
-            # (django/asgiref#535). Join in a dedicated thread, not the loop's
-            # default executor: work queued there may itself be needed to
-            # unpark the worker, and joins occupying its slots would starve it.
-            future: "Future[None]" = Future()
-
-            def join() -> None:
-                executor.shutdown()
-                try:
-                    future.set_result(None)
-                except InvalidStateError:
-                    # The await below was cancelled while we were joining.
-                    pass
-
-            threading.Thread(target=join, daemon=True).start()
-            await asyncio.wrap_future(future)
+            # Wait for the executor's calls to end, but not with a blocking
+            # shutdown(): its thread may itself be waiting for this event loop,
+            # which would deadlock (django/asgiref#535). It runs one call at a
+            # time, in order, so once this last one is done, they all are.
+            try:
+                done = executor.submit(lambda: None)
+            except RuntimeError:
+                # The program is exiting, and waits for the thread itself
+                return
+            executor.shutdown(wait=False)
+            await asyncio.wrap_future(done)
 
 
 class _TaskContext:
@@ -628,8 +680,9 @@ class SyncToAsync(Generic[_P, _R]):
     deadlock_context: "contextvars.ContextVar[bool]" = contextvars.ContextVar("deadlock_context")
 
     # Maintaining a weak reference to the context ensures that thread pools are
-    # erased once the context goes out of scope. This terminates the thread pool.
-    context_to_thread_executor: "weakref.WeakKeyDictionary[ThreadSensitiveContext, ThreadPoolExecutor]" = (
+    # erased once the context goes out of scope. This terminates the thread pool,
+    # unless a caller that passed it to the context still holds it.
+    context_to_thread_executor: "weakref.WeakKeyDictionary[ThreadSensitiveContext, Executor]" = (
         weakref.WeakKeyDictionary()
     )
 
@@ -667,6 +720,7 @@ class SyncToAsync(Generic[_P, _R]):
     async def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         __traceback_hide__ = True  # noqa: F841
         loop = asyncio.get_running_loop()
+        calling_task = asyncio.current_task()
 
         # Work out what thread to run the code in
         if self._thread_sensitive:
@@ -679,6 +733,14 @@ class SyncToAsync(Generic[_P, _R]):
                 # to use a per-context thread pool executor
                 thread_sensitive_context = self.thread_sensitive_context.get()
 
+                if thread_sensitive_context._exited:
+                    # This task was started inside a context with an executor,
+                    # and has outlived it. A new thread would not be the one
+                    # that the context promised.
+                    raise RuntimeError(
+                        "ThreadSensitiveContext has exited. Tasks created inside a context with an executor "
+                        "must finish before it exits."
+                    )
                 if thread_sensitive_context in self.context_to_thread_executor:
                     # Re-use thread executor in current context
                     executor = self.context_to_thread_executor[thread_sensitive_context]
@@ -710,8 +772,17 @@ class SyncToAsync(Generic[_P, _R]):
         # there (see _restore_context), and finally calls ``child``.
         def func(child: Callable[[], _R]) -> _R:
             def run_child() -> _R:
-                _restore_context(context)
-                return child()
+                # For get_current_task(). This is not a context variable, as a
+                # child task would inherit its parent's. Put the old value back
+                # afterwards: this may be a nested call, and an idle thread
+                # must not keep the task alive.
+                old_task = getattr(self.threadlocal, "current_task", None)
+                self.threadlocal.current_task = calling_task
+                try:
+                    _restore_context(context)
+                    return child()
+                finally:
+                    self.threadlocal.current_task = old_task
 
             return context.run(run_child)
 

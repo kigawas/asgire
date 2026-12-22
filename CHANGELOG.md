@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `ThreadSensitiveContext(executor=...)`, which runs a block's thread-sensitive code in your own single-thread executor, even inside another `ThreadSensitiveContext` or an `async_to_sync` call, syncing upstream [asgiref#596](https://github.com/django/asgiref/pull/596)
+- Add `asgiref.sync.get_current_task()`, which returns the current asyncio task, including in sync code called through `sync_to_async`, syncing upstream [asgiref#609](https://github.com/django/asgiref/pull/609)
+- `ThreadSensitiveContext` no longer starts an extra thread to shut down its executor when it exits, syncing upstream [asgiref#612](https://github.com/django/asgiref/pull/612). It still waits for the executor's calls to finish, but the executor's thread, and any `threading.local` data in it, may now end shortly after the block does
 - Fix context changes being lost or crashing when crossing `sync_to_async` / `async_to_sync`: values are now compared by identity rather than `==`, so an equal but distinct object is propagated and a value's `__eq__` is never called, syncing upstream [asgiref#577](https://github.com/django/asgiref/pull/577)
 - Fix a cancelled `sync_to_async` call copying context back from a worker thread that is still running, which could fail later thread-sensitive calls with `CurrentThreadExecutor already quit or is broken`, syncing upstream [asgiref#621](https://github.com/django/asgiref/issues/621)
 - Fix `Local(thread_critical=True)` leaking a context variable and its value into the caller on every `async_to_sync` call that runs in its own event loop thread, syncing upstream [asgiref#610](https://github.com/django/asgiref/issues/610). Data set inside an `AsyncSingleThreadContext` is still kept after it exits, as in upstream
