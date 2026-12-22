@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## 3.14.0
 
+- Add support for Python 3.15, including its free-threaded build, syncing upstream [asgiref#581](https://github.com/django/asgiref/pull/581)
+- This is the last version that supports Python 3.10, which has reached its end of life. Upstream has already dropped it
+- Deprecate `asgiref.timeout.timeout`, which will be removed in a future version: use `asyncio.timeout()` instead, syncing upstream [asgiref#598](https://github.com/django/asgiref/pull/598). Unlike the old class, `asyncio.timeout()` only works with `async with`, not `with`, and its `expired()` is a method, so `if cm.expired:` would always be true. Python 3.10 doesn't have it, so there is no warning there
 - Add `ThreadSensitiveContext(executor=...)`, which runs a block's thread-sensitive code in your own single-thread executor, even inside another `ThreadSensitiveContext` or an `async_to_sync` call, syncing upstream [asgiref#596](https://github.com/django/asgiref/pull/596)
 - Add `asgiref.sync.get_current_task()`, which returns the current asyncio task, including in sync code called through `sync_to_async`, syncing upstream [asgiref#609](https://github.com/django/asgiref/pull/609)
 - `ThreadSensitiveContext` no longer starts an extra thread to shut down its executor when it exits, syncing upstream [asgiref#612](https://github.com/django/asgiref/pull/612). It still waits for the executor's calls to finish, but the executor's thread, and any `threading.local` data in it, may now end shortly after the block does

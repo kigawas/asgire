@@ -1,9 +1,33 @@
 # NEWLY ADDED
 import asyncio
+import sys
+import warnings
 
 import pytest
 
 from asgiref.timeout import timeout
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires asyncio.timeout")
+async def test_timeout_is_deprecated():
+    with pytest.warns(DeprecationWarning, match=r"Use asyncio\.timeout\(\) instead") as caught:
+        cm = timeout(1)
+    # The warning points at the code that has to change
+    assert [warning.filename for warning in caught] == [__file__]
+
+    # Still functional whilst deprecated
+    async with cm:
+        await asyncio.sleep(0)
+    assert cm.expired is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.version_info >= (3, 11), reason="asyncio.timeout exists")
+async def test_timeout_is_not_deprecated_without_replacement():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        timeout(1)
 
 
 @pytest.mark.asyncio
@@ -61,7 +85,7 @@ async def test_remaining_property():
 @pytest.mark.asyncio
 async def test_deprecated_loop_parameter():
     loop = asyncio.get_running_loop()
-    with pytest.warns(DeprecationWarning):
+    with pytest.warns(DeprecationWarning, match="loop argument"):
         timeout(1.0, loop=loop)
 
 
