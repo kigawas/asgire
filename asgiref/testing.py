@@ -1,16 +1,8 @@
 import asyncio
 import contextvars
-import sys
 import time
 
 from .compatibility import guarantee_single_callable
-
-# Unlike our own timeout, asyncio's undoes its cancellation of the calling task
-# (Task.uncancel(), also new in 3.11), so the task is not left "cancelling".
-if sys.version_info >= (3, 11):
-    from asyncio import timeout as async_timeout
-else:
-    from .timeout import timeout as async_timeout
 
 
 class ApplicationCommunicator:
@@ -56,7 +48,7 @@ class ApplicationCommunicator:
         Waits for the application to stop itself and returns any exceptions.
         """
         try:
-            async with async_timeout(timeout):  # ty: ignore[invalid-context-manager]
+            async with asyncio.timeout(timeout):
                 try:
                     await self.future
                     self.future.result()
@@ -109,9 +101,9 @@ class ApplicationCommunicator:
             self.future.result()
         # Wait and receive the message
         try:
-            async with async_timeout(timeout):  # ty: ignore[invalid-context-manager]
+            async with asyncio.timeout(timeout):
                 return await self.output_queue.get()
-        except asyncio.TimeoutError as e:
+        except TimeoutError as e:
             # See if we have another error to raise inside
             if self.future.done():
                 self.future.result()

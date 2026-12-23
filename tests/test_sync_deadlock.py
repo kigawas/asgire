@@ -9,7 +9,6 @@ import multiprocessing
 import pytest
 
 from asgiref.sync import sync_to_async
-from asgiref.timeout import timeout
 
 
 @pytest.mark.asyncio
@@ -26,7 +25,7 @@ async def test_thread_sensitive_deadlocks_on_cross_dependent_blocking_calls():
     asyncio.ensure_future(setter())
 
     with pytest.raises(asyncio.TimeoutError):
-        async with timeout(0.5):
+        async with asyncio.timeout(0.5):
             await waiter()
 
     # Unblock so the setter task can finish cleanly

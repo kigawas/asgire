@@ -7,7 +7,6 @@
 
 
 import asyncio
-import sys
 import warnings
 from types import TracebackType
 from typing import (
@@ -31,7 +30,7 @@ class timeout:
     timeout - value in seconds or None to disable timeout logic
     loop - asyncio compatible event loop
 
-    Deprecated: use asyncio.timeout() instead, on Python 3.11 and later.
+    Deprecated: use asyncio.timeout() instead.
     """
 
     def __init__(
@@ -40,14 +39,11 @@ class timeout:
         *,
         loop: Optional[asyncio.AbstractEventLoop] = None,
     ) -> None:
-        # asyncio.timeout() is new in 3.11. Until then this class has no
-        # replacement in the standard library, and asgiref.testing uses it.
-        if sys.version_info >= (3, 11):
-            warnings.warn(
-                "asgiref.timeout.timeout is deprecated. Use asyncio.timeout() instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
+        warnings.warn(
+            "asgiref.timeout.timeout is deprecated. Use asyncio.timeout() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._timeout = timeout
         if loop is None:
             loop = asyncio.get_running_loop()
@@ -115,7 +111,7 @@ class timeout:
         if exc_type is asyncio.CancelledError and self._cancelled:
             self._cancel_handler = None
             self._task = None
-            raise asyncio.TimeoutError
+            raise TimeoutError
         if self._timeout is not None and self._cancel_handler is not None:
             self._cancel_handler.cancel()
             self._cancel_handler = None

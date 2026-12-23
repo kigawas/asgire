@@ -6,7 +6,6 @@ classifiers = [
   "Operating System :: OS Independent",
   "Programming Language :: Python",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
@@ -14,12 +13,11 @@ classifiers = [
   "Programming Language :: Python :: 3.15",
   "Programming Language :: Python :: Free Threading :: 2 - Beta",
 ]
-dependencies = ["typing_extensions>=4; python_version < '3.11'"]
 description = "The revamped and modernized drop-in replacement for asgiref"
 license = "BSD-3-Clause"
 name = "asgire"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 version = "3.14.0"
 
 [project.urls]
@@ -47,8 +45,6 @@ name = "asgiref"
 [tool.pytest.ini_options]
 asyncio_default_fixture_loop_scope = "function"
 asyncio_mode = "strict"
-# Tests still use it, as asyncio.timeout() needs Python 3.11
-filterwarnings = ["ignore:asgiref.timeout.timeout is deprecated:DeprecationWarning"]
 testpaths = ["tests"]
 
 [tool.coverage.run]
