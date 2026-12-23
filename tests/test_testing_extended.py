@@ -1,6 +1,7 @@
 # NEWLY ADDED
 import asyncio
 import gc
+import warnings
 
 import pytest
 
@@ -121,6 +122,18 @@ async def test_receive_output_timeout_cancels_running_app():
     _ = instance.future
     with pytest.raises(asyncio.TimeoutError):
         await instance.receive_output(timeout=0.01)
+
+
+@pytest.mark.asyncio
+async def test_timeouts_do_not_use_deprecated_code():
+    async def app(scope, receive, send):
+        await send({"type": "done"})
+
+    instance = ApplicationCommunicator(app, {"type": "test"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert await instance.receive_output() == {"type": "done"}
+        await instance.wait()
 
 
 @pytest.mark.asyncio
