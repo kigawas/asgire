@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Drop support for Python 3.10, which has reached its end of life, syncing upstream [asgiref#581](https://github.com/django/asgiref/pull/581). asgire now needs Python 3.11 or later, and no longer depends on `typing_extensions`
+
 ## 3.14.0
 
 - Add support for Python 3.15, including its free-threaded build, syncing upstream [asgiref#581](https://github.com/django/asgiref/pull/581)

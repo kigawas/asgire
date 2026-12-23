@@ -1,15 +1,15 @@
 # NEWLY ADDED
 import asyncio
-import sys
-import warnings
 
 import pytest
 
 from asgiref.timeout import timeout
 
+# Every test here uses the deprecated class on purpose
+pytestmark = pytest.mark.filterwarnings("ignore:asgiref.timeout.timeout is deprecated:DeprecationWarning")
+
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="requires asyncio.timeout")
 async def test_timeout_is_deprecated():
     with pytest.warns(DeprecationWarning, match=r"Use asyncio\.timeout\(\) instead") as caught:
         cm = timeout(1)
@@ -20,14 +20,6 @@ async def test_timeout_is_deprecated():
     async with cm:
         await asyncio.sleep(0)
     assert cm.expired is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(sys.version_info >= (3, 11), reason="asyncio.timeout exists")
-async def test_timeout_is_not_deprecated_without_replacement():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        timeout(1)
 
 
 @pytest.mark.asyncio
