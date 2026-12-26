@@ -1,0 +1,16 @@
+version: 2
+updates:
+  # The workflows pin each action to a commit. This keeps those pins current,
+  # with one weekly PR for all of them.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Only offer a release once it is a week old, so a bad or hijacked one
+    # has time to be pulled first.
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
