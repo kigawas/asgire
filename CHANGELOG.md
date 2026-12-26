@@ -1,9 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Upload a PEP 740 attestation with each file on PyPI, which shows that this repository's release workflow uploaded it. 3.14.1 was meant to have them, but its files went up without one
+
 ## 3.14.1
 
 - Drop support for Python 3.10, which has reached its end of life, syncing upstream [asgiref#581](https://github.com/django/asgiref/pull/581). asgire now needs Python 3.11 or later, and no longer depends on `typing_extensions`
-- Publish releases with PyPI trusted publishing instead of API tokens. Each file on PyPI also gets a PEP 740 attestation, which shows that this repository's release workflow uploaded it
+- Publish releases with PyPI trusted publishing instead of API tokens
 
 ## 3.14.0
 

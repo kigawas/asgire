@@ -28,7 +28,6 @@ jobs:
 
   # Only this job can get an OIDC token. PyPI and TestPyPI trust this
   # workflow in the pypi environment, which needs an approval and a v* tag.
-  # uv also signs each file and uploads a PEP 740 attestation.
   publish:
     name: Publish
     needs: build
@@ -38,6 +37,12 @@ jobs:
       url: https://pypi.org/project/asgire/
     permissions:
       id-token: write
+    env:
+      # uv signs each file and uploads a PEP 740 attestation only with this
+      # preview feature on; without it, it uploads files with no attestation.
+      UV_PREVIEW_FEATURES: pypi-attestations
+      # Fail instead of uploading a file without an attestation.
+      UV_PUBLISH_ATTESTATIONS: always
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
